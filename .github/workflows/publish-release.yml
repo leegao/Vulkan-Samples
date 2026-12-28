@@ -1,0 +1,381 @@
+name: Publish Vulkan Samples Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag, or commit SHA to collect build artifacts and assets/shaders from (ignored for run lookup if run_id is set)
+        required: false
+        default: main
+        type: string
+      run_id:
+        description: Optional workflow run ID to extract binaries from instead of resolving ref
+        required: false
+        default: ''
+        type: string
+      workflow:
+        description: Workflow file name or ID to query when run_id is empty
+        required: false
+        default: build.yml
+        type: string
+      build_type:
+        description: Build type suffix used in artifact names (e.g. build-ubuntu-Release)
+        required: false
+        default: Release
+        type: string
+      release_tag:
+        description: Rolling GitHub release tag to publish the 3 artifacts to
+        required: false
+        default: vulkan-samples-latest
+        type: string
+      repo:
+        description: Optional OWNER/REPO override (defaults to current repository)
+        required: false
+        default: ''
+        type: string
+      prerelease:
+        description: Mark the GitHub release as a prerelease
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  actions: read
+  checks: read
+  contents: write
+
+concurrency:
+  group: publish-vulkan-samples-release-${{ inputs.release_tag || 'vulkan-samples-latest' }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INPUT_REF: ${{ inputs.ref }}
+      INPUT_RUN_ID: ${{ inputs.run_id }}
+      INPUT_WORKFLOW: ${{ inputs.workflow }}
+      INPUT_BUILD_TYPE: ${{ inputs.build_type }}
+      INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+      INPUT_REPO: ${{ inputs.repo }}
+      INPUT_PRERELEASE: ${{ inputs.prerelease }}
+      DEFAULT_REPO: ${{ github.repository }}
+      WORKFLOW_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - name: Resolve run and extract built binaries
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          REPO="${INPUT_REPO:-$DEFAULT_REPO}"
+          REF="${INPUT_REF:-main}"
+          WORKFLOW="${INPUT_WORKFLOW:-build.yml}"
+          BUILD_TYPE="${INPUT_BUILD_TYPE:-Release}"
+
+          STAGE_DIR="${RUNNER_TEMP}/release_stage"
+          TMP_DIR="$(mktemp -d -t vulkan_samples_pkg.XXXXXX)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+
+          log() {
+            echo "[publish-release] $*" >&2
+          }
+
+          RUN_ID=""
+          COMMIT_SHA=""
+          SOURCE_DESC=""
+
+          if [[ -n "${INPUT_RUN_ID//[[:space:]]/}" ]]; then
+            RUN_ID="$(printf '%s' "$INPUT_RUN_ID" | tr -d '[:space:]')"
+            if ! [[ "$RUN_ID" =~ ^[0-9]+$ ]]; then
+              echo "ERROR: invalid run ID '${RUN_ID}' (expected numeric ID)." >&2
+              exit 1
+            fi
+            log "Using explicit run ID on ${REPO}: ${RUN_ID}"
+            SOURCE_DESC="Explicit run: \`${RUN_ID}\`"
+          else
+            log "Resolving '${REF}' on ${REPO}..."
+            COMMIT_SHA="$(gh api "repos/${REPO}/commits/${REF}" --jq '.sha')"
+            log "Resolved commit SHA: ${COMMIT_SHA}"
+            SOURCE_DESC="Ref \`${REF}\` (\`${COMMIT_SHA}\`)"
+
+            RUN_ID="$(
+              gh api "repos/${REPO}/actions/workflows/${WORKFLOW}/runs?head_sha=${COMMIT_SHA}&per_page=100" \
+                --jq '
+                  .workflow_runs
+                  | sort_by(.created_at)
+                  | reverse
+                  | (map(select(.status == "completed" and .conclusion == "success"))[0].id
+                     // map(select(.status == "completed"))[0].id
+                     // .[0].id
+                     // empty)
+                '
+            )"
+
+            if [[ -z "$RUN_ID" ]]; then
+              echo "ERROR: no runs found for workflow '${WORKFLOW}' on commit ${COMMIT_SHA} (ref: ${REF})." >&2
+              exit 1
+            fi
+            log "Selected workflow run ID: ${RUN_ID}"
+          fi
+
+          RUN_META="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}")"
+          RUN_URL="$(jq -r '.html_url // ""' <<<"$RUN_META")"
+          RUN_EVENT="$(jq -r '.event // "unknown"' <<<"$RUN_META")"
+          RUN_STATUS="$(jq -r '.status // "unknown"' <<<"$RUN_META")"
+          RUN_CONCLUSION="$(jq -r '.conclusion // ""' <<<"$RUN_META")"
+
+          if [[ -z "$COMMIT_SHA" ]]; then
+            COMMIT_SHA="$(jq -r '.head_sha // empty' <<<"$RUN_META")"
+          fi
+          if [[ -z "$COMMIT_SHA" ]]; then
+            echo "ERROR: could not determine commit SHA for run ${RUN_ID}." >&2
+            exit 1
+          fi
+
+          SHORT_SHA="${COMMIT_SHA:0:12}"
+          COMMIT_SUBJECT="$(gh api "repos/${REPO}/commits/${COMMIT_SHA}" --jq '.commit.message | split("\n")[0]' 2>/dev/null || true)"
+
+          log "Run ${RUN_ID} (${RUN_EVENT}, status=${RUN_STATUS}, conclusion=${RUN_CONCLUSION:-'-'}, sha=${SHORT_SHA})"
+
+          # List non-expired artifacts for the selected run.
+          ARTIFACTS_JSON="$(
+            gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/artifacts?per_page=100" \
+              --jq '.artifacts[] | select(.expired == false) | {id, name, size_in_bytes}'
+          )"
+
+          if [[ -z "$ARTIFACTS_JSON" ]]; then
+            echo "ERROR: no non-expired artifacts found for run ${RUN_ID}." >&2
+            exit 1
+          fi
+
+          log "Available non-expired artifacts:"
+          jq -r '"  - \(.name) (id=\(.id), bytes=\(.size_in_bytes))"' <<<"$ARTIFACTS_JSON" >&2
+
+          # Resolve Linux and Windows artifact IDs/names, preferring the requested build_type.
+          pick_artifact() {
+            local platform="$1"
+            local preferred="build-${platform}-${BUILD_TYPE}"
+            local line
+            line="$(jq -c --arg pref "$preferred" 'select(.name == $pref)' <<<"$ARTIFACTS_JSON" | head -n 1 || true)"
+            if [[ -z "$line" ]]; then
+              line="$(jq -c --arg plat "$platform" 'select(.name | ascii_downcase | contains($plat))' <<<"$ARTIFACTS_JSON" | head -n 1 || true)"
+            fi
+            printf '%s' "$line"
+          }
+
+          LINUX_ART="$(pick_artifact "ubuntu")"
+          if [[ -z "$LINUX_ART" ]]; then
+            LINUX_ART="$(pick_artifact "linux")"
+          fi
+          WINDOWS_ART="$(pick_artifact "windows")"
+
+          if [[ -z "$LINUX_ART" ]]; then
+            echo "ERROR: could not find a non-expired Linux/ubuntu artifact in run ${RUN_ID}." >&2
+            exit 1
+          fi
+          if [[ -z "$WINDOWS_ART" ]]; then
+            echo "ERROR: could not find a non-expired Windows artifact in run ${RUN_ID}." >&2
+            exit 1
+          fi
+
+          download_and_extract_binary() {
+            local art_json="$1"
+            local label="$2"
+            local binary_name="$3"
+            local make_exec="$4"
+
+            local art_id art_name tmp_zip extract_dir found_bin
+            art_id="$(jq -r '.id' <<<"$art_json")"
+            art_name="$(jq -r '.name' <<<"$art_json")"
+            tmp_zip="${TMP_DIR}/${label}.zip"
+            extract_dir="${TMP_DIR}/${label}"
+
+            log "Downloading ${label} artifact '${art_name}' (id=${art_id})..."
+            gh api "repos/${REPO}/actions/artifacts/${art_id}/zip" >"$tmp_zip"
+
+            mkdir -p "$extract_dir"
+            python3 - "$tmp_zip" "$extract_dir" <<'PY'
+          import sys, zipfile
+          zip_path, dest_dir = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              zf.extractall(dest_dir)
+          PY
+            rm -f "$tmp_zip"
+
+            found_bin="$(find "$extract_dir" -type f -name "$binary_name" | head -n 1 || true)"
+            if [[ -z "$found_bin" ]]; then
+              echo "ERROR: '${binary_name}' not found inside artifact '${art_name}'. Contents:" >&2
+              find "$extract_dir" -maxdepth 4 -type f >&2 || true
+              exit 1
+            fi
+
+            mv "$found_bin" "${STAGE_DIR}/${binary_name}"
+            if [[ "$make_exec" == "true" ]]; then
+              chmod +x "${STAGE_DIR}/${binary_name}"
+            fi
+            log "Extracted ${binary_name} -> ${STAGE_DIR}/${binary_name}"
+          }
+
+          download_and_extract_binary "$LINUX_ART" "linux" "vulkan_samples" "true"
+          download_and_extract_binary "$WINDOWS_ART" "windows" "vulkan_samples.exe" "false"
+
+          ls -lh "$STAGE_DIR"
+
+          {
+            echo "repo=${REPO}"
+            echo "run_id=${RUN_ID}"
+            echo "run_url=${RUN_URL}"
+            echo "run_event=${RUN_EVENT}"
+            echo "run_conclusion=${RUN_CONCLUSION:-$RUN_STATUS}"
+            echo "commit_sha=${COMMIT_SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "commit_subject<<EOF"
+            echo "${COMMIT_SUBJECT}"
+            echo "EOF"
+            echo "source_desc<<EOF"
+            echo "${SOURCE_DESC}"
+            echo "EOF"
+            echo "stage_dir=${STAGE_DIR}"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Checkout repository for assets and shaders
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ steps.resolve.outputs.repo }}
+          ref: ${{ steps.resolve.outputs.commit_sha }}
+          submodules: false
+          fetch-depth: 1
+          path: repo_src
+
+      - name: Fetch assets submodule
+        working-directory: repo_src
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! git submodule update --init --depth 1 assets; then
+            echo "Shallow submodule fetch failed; retrying without --depth 1..." >&2
+            git submodule update --init assets
+          fi
+
+      - name: Package assets and shaders as tar.xz
+        env:
+          STAGE_DIR: ${{ steps.resolve.outputs.stage_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_ARCHIVE="${STAGE_DIR}/assets-shaders.tar.xz"
+
+          if [[ ! -d repo_src/assets ]] || [[ ! -d repo_src/shaders ]]; then
+            echo "ERROR: expected repo_src/assets and repo_src/shaders directories to exist." >&2
+            exit 1
+          fi
+
+          echo "[publish-release] Creating assets-shaders.tar.xz..." >&2
+          XZ_OPT="-6 -T0" tar --exclude='.git' -cJf "$OUT_ARCHIVE" -C repo_src assets shaders
+          ls -lh "$STAGE_DIR"
+
+      - name: Publish rolling GitHub release
+        env:
+          STAGE_DIR: ${{ steps.resolve.outputs.stage_dir }}
+          REPO: ${{ steps.resolve.outputs.repo }}
+          RUN_ID: ${{ steps.resolve.outputs.run_id }}
+          RUN_URL: ${{ steps.resolve.outputs.run_url }}
+          COMMIT_SHA: ${{ steps.resolve.outputs.commit_sha }}
+          COMMIT_SUBJECT: ${{ steps.resolve.outputs.commit_subject }}
+          SOURCE_DESC: ${{ steps.resolve.outputs.source_desc }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RELEASE_TAG="${INPUT_RELEASE_TAG:-vulkan-samples-latest}"
+          WORKFLOW="${INPUT_WORKFLOW:-build.yml}"
+          PRERELEASE="${INPUT_PRERELEASE:-true}"
+
+          LINUX_BIN="${STAGE_DIR}/vulkan_samples"
+          WIN_BIN="${STAGE_DIR}/vulkan_samples.exe"
+          ASSETS_ARCHIVE="${STAGE_DIR}/assets-shaders.tar.xz"
+
+          LINUX_SIZE="$(du -h "$LINUX_BIN" | cut -f1)"
+          WIN_SIZE="$(du -h "$WIN_BIN" | cut -f1)"
+          ASSETS_SIZE="$(du -h "$ASSETS_ARCHIVE" | cut -f1)"
+
+          LINUX_SHA="$(sha256sum "$LINUX_BIN" | awk '{print $1}')"
+          WIN_SHA="$(sha256sum "$WIN_BIN" | awk '{print $1}')"
+          ASSETS_SHA="$(sha256sum "$ASSETS_ARCHIVE" | awk '{print $1}')"
+
+          NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
+          cat >"$NOTES_FILE" <<EOF
+          Prebuilt Vulkan Samples binaries and runtime \`assets/\` + \`shaders/\` bundle.
+
+          - **Source:** ${SOURCE_DESC}
+          - **Commit:** \`${COMMIT_SHA}\` — ${COMMIT_SUBJECT}
+          - **Build Workflow:** \`${WORKFLOW}\` ([run ${RUN_ID}](${RUN_URL}))
+          - **Repository:** \`${REPO}\`
+          - **Updated:** $(date -u +%Y-%m-%dT%H:%M:%SZ)
+          - **Publish workflow run:** ${WORKFLOW_RUN_URL}
+
+          ## Artifacts
+
+          | File | Size | SHA-256 |
+          | --- | ---: | --- |
+          | \`vulkan_samples\` | ${LINUX_SIZE} | \`${LINUX_SHA}\` |
+          | \`vulkan_samples.exe\` | ${WIN_SIZE} | \`${WIN_SHA}\` |
+          | \`assets-shaders.tar.xz\` | ${ASSETS_SIZE} | \`${ASSETS_SHA}\` |
+
+          ## Download & Extract
+
+          \`\`\`bash
+          gh release download ${RELEASE_TAG} -R ${GITHUB_REPOSITORY} --clobber
+          tar -xJf assets-shaders.tar.xz
+          chmod +x vulkan_samples
+          \`\`\`
+
+          Run \`vulkan_samples\` (Linux) or \`vulkan_samples.exe\` (Windows) from the directory containing the extracted \`assets/\` and \`shaders/\` folders.
+          EOF
+
+          if gh release view "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "[publish-release] Updating existing release '${RELEASE_TAG}'..." >&2
+            gh release upload "$RELEASE_TAG" \
+              "$LINUX_BIN" "$WIN_BIN" "$ASSETS_ARCHIVE" \
+              -R "$GITHUB_REPOSITORY" \
+              --clobber
+            EDIT_ARGS=(
+              -R "$GITHUB_REPOSITORY"
+              --title "Vulkan Samples Binaries (${RELEASE_TAG})"
+              --notes-file "$NOTES_FILE"
+            )
+            if [[ "$PRERELEASE" == "true" ]]; then
+              EDIT_ARGS+=(--prerelease)
+            else
+              EDIT_ARGS+=(--prerelease=false)
+            fi
+            gh release edit "$RELEASE_TAG" "${EDIT_ARGS[@]}"
+          else
+            echo "[publish-release] Creating release '${RELEASE_TAG}'..." >&2
+            CREATE_ARGS=(
+              -R "$GITHUB_REPOSITORY"
+              --target "$GITHUB_SHA"
+              --title "Vulkan Samples Binaries (${RELEASE_TAG})"
+              --notes-file "$NOTES_FILE"
+            )
+            if [[ "$PRERELEASE" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease --latest=false)
+            fi
+            gh release create "$RELEASE_TAG" \
+              "$LINUX_BIN" "$WIN_BIN" "$ASSETS_ARCHIVE" \
+              "${CREATE_ARGS[@]}"
+          fi
+
+          {
+            echo "## Published Vulkan Samples Release"
+            echo ""
+            cat "$NOTES_FILE"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+          echo "[publish-release] Done!" >&2
